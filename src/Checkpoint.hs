@@ -38,7 +38,8 @@ getVector = do
 -- ============================================================
 
 data CheckpointData = CheckpointData
-  { ckOnlineWeights :: !NetworkWeights
+  { ckBoardSize     :: !Int
+  , ckOnlineWeights :: !NetworkWeights
   , ckTargetWeights :: !NetworkWeights
   , ckAdamState     :: !AdamState
   , ckEpsilon       :: !Double
@@ -128,6 +129,7 @@ getAdamState = AdamState
 
 putCheckpoint :: CheckpointData -> Put
 putCheckpoint ck = do
+  putWord32le (fromIntegral (ckBoardSize     ck))
   putNetworkWeights (ckOnlineWeights ck)
   putNetworkWeights (ckTargetWeights ck)
   putAdamState      (ckAdamState     ck)
@@ -137,7 +139,8 @@ putCheckpoint ck = do
 
 getCheckpoint :: Get CheckpointData
 getCheckpoint = CheckpointData
-  <$> getNetworkWeights
+  <$> (fromIntegral <$> getWord32le)
+  <*> getNetworkWeights
   <*> getNetworkWeights
   <*> getAdamState
   <*> getDoublele
@@ -148,15 +151,12 @@ getCheckpoint = CheckpointData
 -- 公開 API
 -- ============================================================
 
--- | チェックポイントをファイルに保存
 saveCheckpoint :: FilePath -> CheckpointData -> IO ()
 saveCheckpoint path ck = do
   let bs = runPut (putCheckpoint ck)
   BL.writeFile path bs
   hPutStrLn stderr $ "[Checkpoint] Saved to: " ++ path
 
--- | チェックポイントをファイルから読み込み。
---   ファイルが存在しない場合や破損している場合は Left を返す。
 loadCheckpoint :: FilePath -> IO (Either String CheckpointData)
 loadCheckpoint path = do
   result <- try (BL.readFile path) :: IO (Either SomeException BL.ByteString)

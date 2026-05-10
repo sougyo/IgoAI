@@ -1,8 +1,8 @@
 -- | IgoAI メインエントリポイント。
 --   使い方:
---     IgoAI train [checkpoint.bin]   -- 学習開始/再開（Ctrl+C で中断・保存）
---     IgoAI play  [checkpoint.bin]   -- 学習済みモデルと対局
---     IgoAI demo  [checkpoint.bin]   -- AI 同士の自動対局デモ
+--     IgoAI train [--size N] [checkpoint.bin]   -- 学習開始/再開（Ctrl+C で中断・保存）
+--     IgoAI play  [--size N] [checkpoint.bin]   -- 学習済みモデルと対局
+--     IgoAI demo  [--size N] [checkpoint.bin]   -- AI 同士の自動対局デモ
 module Main where
 
 import Control.Exception     (SomeException, try)
@@ -27,23 +27,36 @@ main :: IO ()
 main = do
   hSetBuffering stdout LineBuffering
   args <- getArgs
-  case args of
-    ["train"]          -> trainMode "checkpoint.bin"  Nothing
-    ["train", ckPath]  -> trainMode ckPath            Nothing
-    ["play"]           -> playMode  "checkpoint.bin"
-    ["play",  ckPath]  -> playMode  ckPath
-    ["demo"]           -> demoMode  "checkpoint.bin"
-    ["demo",  ckPath]  -> demoMode  ckPath
+  let (sizeM, rest) = parseSize args
+      bs = case sizeM of { Just n -> n; Nothing -> defaultBoardSize }
+  case rest of
+    ["train"]          -> trainMode bs "checkpoint.bin" Nothing
+    ["train", ckPath]  -> trainMode bs ckPath           Nothing
+    ["play"]           -> playMode  bs "checkpoint.bin"
+    ["play",  ckPath]  -> playMode  bs ckPath
+    ["demo"]           -> demoMode  bs "checkpoint.bin"
+    ["demo",  ckPath]  -> demoMode  bs ckPath
     _                  -> printUsage
+
+-- | コマンドライン引数のどこにあっても --size N を取り出す
+parseSize :: [String] -> (Maybe Int, [String])
+parseSize [] = (Nothing, [])
+parseSize ("--size" : n : rest) = case reads n of
+  [(x, "")] -> (Just x, rest)
+  _         -> let (m, r) = parseSize (n : rest) in (m, "--size" : r)
+parseSize (x : rest) = let (m, r) = parseSize rest in (m, x : r)
 
 printUsage :: IO ()
 printUsage = mapM_ putStrLn
-  [ "IgoAI - 9路盤囲碁深層Q学習"
+  [ "IgoAI - 囲碁深層Q学習"
   , ""
   , "使い方:"
-  , "  IgoAI train [checkpoint.bin]  -- 学習開始/再開"
-  , "  IgoAI play  [checkpoint.bin]  -- AI と対局（人間=黒番）"
-  , "  IgoAI demo  [checkpoint.bin]  -- AI 同士の対局デモ"
+  , "  IgoAI train [--size N] [checkpoint.bin]  -- 学習開始/再開"
+  , "  IgoAI play  [--size N] [checkpoint.bin]  -- AI と対局（人間=黒番）"
+  , "  IgoAI demo  [--size N] [checkpoint.bin]  -- AI 同士の対局デモ"
+  , ""
+  , "  --size N : 盤サイズ（デフォルト: 9）。例: --size 5"
+  , "  チェックポイントが存在する場合は保存済みの盤サイズを優先します。"
   , ""
   , "学習中は Ctrl+C でいつでも中断・保存できます。"
   ]
@@ -52,20 +65,17 @@ printUsage = mapM_ putStrLn
 -- 訓練モード
 -- ============================================================
 
-trainMode :: FilePath -> Maybe Int -> IO ()
-trainMode ckPath _mbSeed = do
+trainMode :: Int -> FilePath -> Maybe Int -> IO ()
+trainMode bsDefault ckPath _mbSeed = do
   gen <- newStdGen
-  let cfg = defaultConfig
-
-  -- チェックポイントから再開、なければ新規作成
-  agent0 <- loadOrInitAgent gen cfg ckPath
-
+  agent0 <- loadOrInitAgent gen bsDefault ckPath
+  let cfg = agConfig agent0
   agentRef <- newIORef agent0
   putStrLn "[Train] 学習開始。Ctrl+C で中断・保存します。"
-  putStrLn $ "[Train] バッファ容量=" ++ show (dqnBufferCap cfg)
+  putStrLn $ "[Train] 盤サイズ=" ++ show (dqnBoardSize cfg)
+          ++ " バッファ容量=" ++ show (dqnBufferCap cfg)
           ++ " ウォームアップ=" ++ show (dqnWarmup cfg)
 
-  -- 割り込みハンドラ付きで学習ループを実行
   result <- try (trainLoop agentRef ckPath) :: IO (Either SomeException ())
   case result of
     Left ex -> do
@@ -74,7 +84,6 @@ trainMode ckPath _mbSeed = do
       saveAgentCheckpoint ckPath agent
     Right _ -> return ()
 
--- | 学習ループ（エピソードごとに進捗を表示）
 trainLoop :: IORef DQNAgent -> FilePath -> IO ()
 trainLoop agentRef ckPath = go (0 :: Int)
   where
@@ -88,7 +97,6 @@ trainLoop agentRef ckPath = go (0 :: Int)
           sz  = bufferSize (agBuffer agent')
           st  = agSteps    agent'
 
-      -- 10エピソードごとに進捗を表示
       if ep `mod` 10 == 0
         then putStrLn $ "[Ep " ++ show ep ++ "] "
                      ++ "ε=" ++ showF3 eps
@@ -96,7 +104,6 @@ trainLoop agentRef ckPath = go (0 :: Int)
                      ++ " steps=" ++ show st
         else return ()
 
-      -- 1000エピソードごとに自動保存
       let eps2 = episodesSinceLastSave + 1
       if eps2 >= 1000
         then do
@@ -108,37 +115,41 @@ trainLoop agentRef ckPath = go (0 :: Int)
 -- 対局モード（人間 vs AI）
 -- ============================================================
 
-playMode :: FilePath -> IO ()
-playMode ckPath = do
+playMode :: Int -> FilePath -> IO ()
+playMode bsDefault ckPath = do
   result <- loadCheckpoint ckPath
+  gen <- newStdGen
   case result of
     Left err -> do
       putStrLn $ "[Play] チェックポイントの読み込み失敗: " ++ err
       putStrLn "[Play] 新規ネットワークで開始します（未学習）。"
-      gen <- newStdGen
-      let agent = newAgent gen defaultConfig
+      let cfg   = defaultConfig { dqnBoardSize = bsDefault }
+          agent = newAgent gen cfg
       humanVsAI agent
     Right ck -> do
-      gen <- newStdGen
-      let agent = checkpointToAgent gen ck defaultConfig
-      putStrLn $ "[Play] チェックポイントを読み込みました (episode=" ++ show (ckEpisodes ck) ++ ")"
+      let bs    = ckBoardSize ck
+          cfg   = defaultConfig { dqnBoardSize = bs }
+          agent = checkpointToAgent gen ck cfg
+      putStrLn $ "[Play] チェックポイントを読み込みました (episode=" ++ show (ckEpisodes ck)
+              ++ ", size=" ++ show bs ++ ")"
       humanVsAI agent
 
 humanVsAI :: DQNAgent -> IO ()
 humanVsAI agent0 = do
+  let bs = dqnBoardSize (agConfig agent0)
   putStrLn "=== 囲碁対局 ==="
   putStrLn "あなた: 黒 (X)  AI: 白 (O)"
   putStrLn "入力形式: 行 列文字 (例: 5 E) または 行 列番号 (例: 5 5) または pass"
-  playLoop newGame agent0
+  playLoop (newGame bs) agent0
   where
     playLoop gs agent = do
-      printBoard (gsBoard gs)
+      let bs = gsBoardSize gs
+      printBoard bs (gsBoard gs)
       putStrLn $ "手番: " ++ show (gsColor gs) ++ "  手数: " ++ show (gsMoveCount gs)
       if isGameOver gs
         then announceResult gs
         else case gsColor gs of
           Black -> do
-            -- 人間の入力
             putStr "あなたの手 (行 列 または pass): "
             line <- getLine
             case parseHumanMove line gs of
@@ -147,19 +158,19 @@ humanVsAI agent0 = do
                 playLoop gs agent
               Just (gs', _) -> playLoop gs' agent
           White -> do
-            -- AI の手番
             let (action, agent') = selectAction agent gs
-            putStrLn $ "AI の手: " ++ showAction action
-            let gs' = applyAIMove gs action
+            putStrLn $ "AI の手: " ++ showAction bs action
+            let gs' = applyAIMove bs gs action
             playLoop gs' agent'
 
-    applyAIMove gs action =
-      let mv = if action == 81 then Pass else Place (action `div` 9, action `mod` 9)
-      in case applyMove gs mv of
-           Just gs' -> gs'
-           Nothing  -> case applyMove gs Pass of
-                         Just gs' -> gs'
-                         Nothing  -> gs
+applyAIMove :: Int -> GameState -> Int -> GameState
+applyAIMove bs gs action =
+  let mv = if action == bs*bs then Pass else Place (action `div` bs, action `mod` bs)
+  in case applyMove gs mv of
+       Just gs' -> gs'
+       Nothing  -> case applyMove gs Pass of
+                     Just gs' -> gs'
+                     Nothing  -> gs
 
 announceResult :: GameState -> IO ()
 announceResult gs = do
@@ -174,58 +185,60 @@ announceResult gs = do
 -- デモモード（AI 同士の対局）
 -- ============================================================
 
-demoMode :: FilePath -> IO ()
-demoMode ckPath = do
+demoMode :: Int -> FilePath -> IO ()
+demoMode bsDefault ckPath = do
   result <- loadCheckpoint ckPath
   gen <- newStdGen
-  let mkAgent ck = checkpointToAgent gen ck defaultConfig
   agent <- case result of
     Left err -> do
       putStrLn $ "[Demo] " ++ err ++ " - 新規ネットワークを使用"
-      return (newAgent gen defaultConfig)
+      let cfg = defaultConfig { dqnBoardSize = bsDefault }
+      return (newAgent gen cfg)
     Right ck -> do
-      putStrLn $ "[Demo] チェックポイント読み込み (ep=" ++ show (ckEpisodes ck) ++ ")"
-      return (mkAgent ck)
+      let bs  = ckBoardSize ck
+          cfg = defaultConfig { dqnBoardSize = bs }
+      putStrLn $ "[Demo] チェックポイント読み込み (ep=" ++ show (ckEpisodes ck)
+              ++ ", size=" ++ show bs ++ ")"
+      return (checkpointToAgent gen ck cfg)
 
   putStrLn "=== AI 対局デモ ==="
-  demoLoop newGame agent agent (0 :: Int)
+  let bs = dqnBoardSize (agConfig agent)
+  demoLoop (newGame bs) agent agent (0 :: Int)
   where
     demoLoop gs blackAgent whiteAgent moveCount = do
-      printBoard (gsBoard gs)
+      let bs = gsBoardSize gs
+      printBoard bs (gsBoard gs)
       putStrLn $ "手番: " ++ show (gsColor gs)
       if isGameOver gs
         then announceResult gs
         else do
-          let (action, curAgent) = selectAction (case gsColor gs of
-                                                   Black -> blackAgent
-                                                   White -> whiteAgent) gs
-          putStrLn $ "AI の手: " ++ showAction action
-          let gs' = case applyMove gs (if action == 81 then Pass else Place (action `div` 9, action `mod` 9)) of
-                      Just s  -> s
-                      Nothing -> case applyMove gs Pass of
-                                   Just s -> s
-                                   Nothing -> gs
+          let curAgent = case gsColor gs of { Black -> blackAgent; White -> whiteAgent }
+          let (action, curAgent') = selectAction curAgent gs
+          putStrLn $ "AI の手: " ++ showAction bs action
+          let gs' = applyAIMove bs gs action
           case gsColor gs of
-            Black -> demoLoop gs' curAgent whiteAgent (moveCount+1)
-            White -> demoLoop gs' blackAgent curAgent (moveCount+1)
+            Black -> demoLoop gs' curAgent' whiteAgent (moveCount+1)
+            White -> demoLoop gs' blackAgent curAgent' (moveCount+1)
 
 -- ============================================================
 -- 盤面表示
 -- ============================================================
 
-printBoard :: Board -> IO ()
-printBoard board = do
+printBoard :: Int -> Board -> IO ()
+printBoard bs board = do
   putStrLn ""
-  putStrLn "   A B C D E F G H I"
-  mapM_ printRow [0..8]
+  let colNames = take bs ['A'..]
+  putStrLn $ "   " ++ intercalate " " (map (:[]) colNames)
+  mapM_ printRow [0..bs-1]
   putStrLn ""
   where
     printRow r = do
-      putStr $ (if r < 9 then " " else "") ++ show (9 - r) ++ " "
-      putStrLn $ intercalate " " [ showStone (getStone board (r, c)) | c <- [0..8] ]
-    showStone  1 = "X"  -- 黒
-    showStone (-1) = "O"  -- 白
-    showStone _  = "."  -- 空
+      let rowNum = bs - r
+      putStr $ (if rowNum < 10 then " " else "") ++ show rowNum ++ " "
+      putStrLn $ intercalate " " [ showStone (getStone bs board (r, c)) | c <- [0..bs-1] ]
+    showStone  1    = "X"
+    showStone (-1)  = "O"
+    showStone _     = "."
 
 -- ============================================================
 -- 入力パース
@@ -233,8 +246,8 @@ printBoard board = do
 
 -- | 人間の入力をパースして着手を適用
 --   対応フォーマット:
---     "5 E" または "5 e"  -- 行番号(1-9) + 列文字(A-I)
---     "5 5"               -- 行番号(1-9) + 列番号(1-9)
+--     "5 E" または "5 e"  -- 行番号(1-bs) + 列文字(A-...)
+--     "5 5"               -- 行番号(1-bs) + 列番号(1-bs)
 --     "pass"              -- パス
 parseHumanMove :: String -> GameState -> Maybe (GameState, Action)
 parseHumanMove input gs
@@ -244,59 +257,66 @@ parseHumanMove input gs
   | otherwise = case words (map toLower' input) of
       [rStr, cStr] -> do
         rNum <- safeRead rStr
-        let r = 9 - rNum
-            c = colIndex cStr
-        if validPos (r, c)
+        let bs = gsBoardSize gs
+            r  = bs - rNum
+            c  = colIndex bs cStr
+        if validPos bs (r, c)
           then case applyMove gs (Place (r, c)) of
                  Just gs' -> Just (gs', Place (r, c))
                  Nothing  -> Nothing
           else Nothing
       _ -> Nothing
   where
-    toLower' c | c >= 'A' && c <= 'Z' = toEnum (fromEnum c + 32)
-               | otherwise = c
+    toLower' ch | ch >= 'A' && ch <= 'Z' = toEnum (fromEnum ch + 32)
+                | otherwise = ch
     strip = reverse . dropWhile (== ' ') . reverse . dropWhile (== ' ')
-    -- 列: 文字 (a-i) または数字 (1-9) のどちらも対応
-    colIndex [c] | c >= 'a' && c <= 'i' = fromEnum c - fromEnum 'a'
-    colIndex s   = case safeRead s of
-                     Just n | n >= 1 && n <= 9 -> n - 1
-                     _ -> -1
+    colIndex bs [ch] | ch >= 'a' && fromEnum ch - fromEnum 'a' < bs =
+                         fromEnum ch - fromEnum 'a'
+    colIndex bs s   = case safeRead s of
+                        Just n | n >= 1 && n <= bs -> n - 1
+                        _ -> -1
     safeRead :: String -> Maybe Int
     safeRead s = case reads s of
                    [(n, "")] -> Just n
                    _         -> Nothing
 
-showAction :: Int -> String
-showAction 81 = "pass"
-showAction idx =
-  let r = idx `div` 9
-      c = idx `mod` 9
-      cols = "ABCDEFGHI"
-  in [cols !! c] ++ " " ++ show (9 - r)
+showAction :: Int -> Int -> String
+showAction bs idx
+  | idx == bs*bs = "pass"
+  | otherwise    =
+      let r    = idx `div` bs
+          c    = idx `mod` bs
+          cols = ['A'..]
+      in [cols !! c] ++ " " ++ show (bs - r)
 
 -- ============================================================
 -- チェックポイント管理
 -- ============================================================
 
-loadOrInitAgent :: StdGen -> DQNConfig -> FilePath -> IO DQNAgent
-loadOrInitAgent gen cfg ckPath = do
+loadOrInitAgent :: StdGen -> Int -> FilePath -> IO DQNAgent
+loadOrInitAgent gen bsDefault ckPath = do
   result <- try (loadCheckpoint ckPath) :: IO (Either SomeException (Either String CheckpointData))
   case result of
     Right (Right ck) -> do
-      putStrLn $ "[Train] チェックポイントから再開 (episode=" ++ show (ckEpisodes ck) ++ ")"
+      let bs  = ckBoardSize ck
+          cfg = defaultConfig { dqnBoardSize = bs }
+      putStrLn $ "[Train] チェックポイントから再開 (episode=" ++ show (ckEpisodes ck)
+              ++ ", size=" ++ show bs ++ ")"
       return (checkpointToAgent gen ck cfg)
     _ -> do
-      putStrLn "[Train] 新規エージェントを初期化"
+      let cfg = defaultConfig { dqnBoardSize = bsDefault }
+      putStrLn $ "[Train] 新規エージェントを初期化 (size=" ++ show bsDefault ++ ")"
       return (newAgent gen cfg)
 
 saveAgentCheckpoint :: FilePath -> DQNAgent -> IO ()
 saveAgentCheckpoint path agent = do
   let ck = CheckpointData
-             { ckOnlineWeights = agOnline  agent
-             , ckTargetWeights = agTarget  agent
-             , ckAdamState     = agAdam    agent
-             , ckEpsilon       = agEpsilon agent
-             , ckSteps         = agSteps   agent
+             { ckBoardSize     = dqnBoardSize (agConfig agent)
+             , ckOnlineWeights = agOnline   agent
+             , ckTargetWeights = agTarget   agent
+             , ckAdamState     = agAdam     agent
+             , ckEpsilon       = agEpsilon  agent
+             , ckSteps         = agSteps    agent
              , ckEpisodes      = agEpisodes agent
              }
   saveCheckpoint path ck

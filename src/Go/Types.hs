@@ -5,7 +5,7 @@ module Go.Types
   , Color(..)
   , toStone
   , flipColor
-  , boardSize
+  , defaultBoardSize
   ) where
 
 -- | 盤面の交点の状態。0=空、1=黒石、-1=白石
@@ -28,6 +28,7 @@ flipColor :: Color -> Color
 flipColor Black = White
 flipColor White = Black
 
--- | 盤面サイズ（9路盤）
-boardSize :: Int
-boardSize = 9
+-- | デフォルトの盤面サイズ（9路盤）
+--   実際の盤面サイズは GameState.gsBoardSize または DQNConfig.dqnBoardSize で保持する
+defaultBoardSize :: Int
+defaultBoardSize = 9

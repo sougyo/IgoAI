@@ -1,4 +1,4 @@
-# IgoAI — 9路盤囲碁 深層Q学習（Haskell 実装）
+# IgoAI — 囲碁 深層Q学習（Haskell 実装）
 
 深層Q学習（DQN）で囲碁を学習するアプリケーションです。  
 機械学習ライブラリを使わず、畳み込みニューラルネットワークの順伝播・逆伝播・Adam オプティマイザをすべて Haskell で実装しています。コードを読んで仕組みを理解することを目的の一つとしています。
@@ -9,35 +9,38 @@
 - **純粋関数優先** — 数値計算・囲碁ルールは純粋関数で記述。IO は学習ループと乱数生成のみ
 - **高速配列** — `Data.Vector.Unboxed` を全面使用。ST モナドで可変演算を行いリストを避ける
 - **中断・再開** — Ctrl+C でいつでも中断してチェックポイント保存。次回そこから再開可能
+- **盤サイズ可変** — `--size N` で任意の盤サイズを指定。5路盤なら 9路盤より大幅に速く学習可能
 
 ## ネットワーク構成
 
+盤サイズ `bs` に対して次元を動的に計算します。下記は 9路盤（`bs=9`）と 5路盤（`bs=5`）の例です。
+
 ```
-Input: 9×9×1  （盤面: 1=黒石, -1=白石, 0=空）
+Input: bs×bs×1  （盤面: 1=黒石, -1=白石, 0=空）
   │
   ▼ Conv2D(3×3, 48フィルタ, same) + ReLU
-  9×9×48
+  bs×bs×48
   │
   ▼ Dropout
   │
   ▼ Conv2D(3×3, 48フィルタ, same) + ReLU
-  9×9×48
+  bs×bs×48
   │
   ▼ MaxPool2D(2×2, stride=2)
-  4×4×48
+  outH×outH×48   outH = (bs-2)/2+1  （9路→4, 5路→2）
   │
   ▼ Dropout
   │
   ▼ Flatten
-  768
+  flatSize        flatSize = outH²×48  （9路→768, 5路→192）
   │
-  ▼ Dense(512) + ReLU
-  512
+  ▼ Dense(dense1) + ReLU
+  dense1          dense1 = max(64, outH²×32)  （9路→512, 5路→128）
   │
   ▼ Dropout
   │
-  ▼ Dense(81)  ← 盤上81手のQ値（線形出力）
-  81
+  ▼ Dense(bs²)  ← 盤上 bs² 手のQ値（線形出力）
+  bs²            （9路→81, 5路→25）
 ```
 
 ## ビルド・実行
@@ -58,60 +61,63 @@ cabal run IgoAI -- <コマンド>
 ### 使い方
 
 ```
-IgoAI train [checkpoint.bin]  -- 学習開始 / 再開
-IgoAI play  [checkpoint.bin]  -- AI と対局（あなた=黒番）
-IgoAI demo  [checkpoint.bin]  -- AI 同士の自動対局デモ
+IgoAI train [--size N] [checkpoint.bin]  -- 学習開始 / 再開
+IgoAI play  [--size N] [checkpoint.bin]  -- AI と対局（あなた=黒番）
+IgoAI demo  [--size N] [checkpoint.bin]  -- AI 同士の自動対局デモ
 ```
 
-チェックポイントファイルを省略した場合は `checkpoint.bin` を使用します。
+- `--size N` で盤サイズを指定（デフォルト: 9）
+- チェックポイントファイルを省略した場合は `checkpoint.bin` を使用
+- チェックポイントが存在する場合は保存済みの盤サイズが優先されます
 
 ### 学習
 
 ```bash
-cabal run IgoAI -- train my_model.bin
+# 5路盤で学習（速い）
+cabal run IgoAI -- train --size 5 model5x5.bin
+
+# 9路盤で学習（遅い）
+cabal run IgoAI -- train model9x9.bin
 ```
 
 - 学習中は 10 エピソードごとに ε・バッファサイズ・総ステップ数を表示します
 - **Ctrl+C** を押すといつでも中断し、チェックポイントを保存します
-- 次回同じコマンドを実行すると自動的に再開します
+- 次回同じコマンドを実行すると自動的に再開します（盤サイズはチェックポイントから復元）
 - 1000 エピソードごとに自動保存されます
 
 ```
-[Train] チェックポイントから再開 (episode=1000)
+[Train] 新規エージェントを初期化 (size=5)
 [Train] 学習開始。Ctrl+C で中断・保存します。
-[Train] バッファ容量=5000 ウォームアップ=200
-[Ep 1010] ε=0.123 buf=4823 steps=12453
+[Train] 盤サイズ=5 バッファ容量=5000 ウォームアップ=200
+[Ep 10] ε=0.924 buf=79 steps=79
+[Ep 20] ε=0.837 buf=178 steps=178
 ...
 ```
 
 ### 対局
 
 ```bash
-cabal run IgoAI -- play my_model.bin
+cabal run IgoAI -- play --size 5 model5x5.bin
 ```
 
 あなたが黒番、AI が白番です。
 
 ```
 入力形式:
-  5 E   → 5行目・E列（行番号1-9 + 列文字A-I）
-  5 5   → 5行目・5列（行番号1-9 + 列番号1-9）
+  3 C   → 3行目・C列（行番号1-bs + 列文字A-...）
+  3 3   → 3行目・3列（行番号1-bs + 列番号1-bs）
   pass  → パス
 ```
 
-盤面の表示例：
+5路盤の盤面表示例：
 
 ```
-   A B C D E F G H I
- 9 . . . . . . . . .
- 8 . . . . . . . . .
- 7 . . . . . . . . .
- 6 . . . . . . . . .
- 5 . O . . X . . . .   ← X=黒, O=白, .=空
- 4 . . . . . . . . .
- 3 . . . . . . . . .
- 2 . . . . . . . . .
- 1 . . . . . . . . .
+   A B C D E
+ 5 . . . . .
+ 4 . . . . .
+ 3 . O . . .   ← X=黒, O=白, .=空
+ 2 . . X . .
+ 1 . . . . .
 ```
 
 ## アルゴリズム
@@ -148,12 +154,12 @@ IgoAI/
 │   │   ├── Tensor.hs       # Tensor3 (HWC) / Tensor1 型と基本演算
 │   │   ├── Activation.hs   # ReLU と逆伝播
 │   │   ├── Layer.hs        # Conv2D・MaxPool・Dense・Dropout の順・逆伝播
-│   │   ├── Network.hs      # ネットワーク全体の順・逆伝播
+│   │   ├── Network.hs      # ネットワーク全体の順・逆伝播（盤サイズから次元を動的計算）
 │   │   └── Optimizer.hs    # Adam オプティマイザ
 │   ├── RL/
 │   │   ├── ReplayBuffer.hs # 経験再生バッファ（循環バッファ）
 │   │   └── DQN.hs          # DQN エージェント・学習ループ
-│   └── Checkpoint.hs       # Data.Binary によるバイナリ保存/読み込み
+│   └── Checkpoint.hs       # Data.Binary によるバイナリ保存/読み込み（盤サイズ含む）
 └── app/
     └── Main.hs             # train / play / demo エントリポイント
 ```
@@ -195,6 +201,11 @@ dInput               = dInput_padded からパディングを除去
 
 ## 性能について
 
-純粋 Haskell の畳み込み演算は BLAS 最適化実装と比較して遅く、WSL2 環境で約 3〜5 秒/エピソードです。本格的な棋力習得には数時間〜数日の継続学習が必要です。
+純粋 Haskell の畳み込み演算は BLAS 最適化実装と比較して遅く、WSL2 環境での目安：
+
+| 盤サイズ | 速度（目安） | 用途 |
+|---|---|---|
+| 5路盤 | 〜0.2 秒/エピソード | 動作確認・短時間の学習実験 |
+| 9路盤 | 〜3〜5 秒/エピソード | 本格学習（数時間〜数日） |
 
 BLAS を使った高速化や、より大きなバッファ・バッチサイズによる学習安定化は `defaultConfig`（`src/RL/DQN.hs`）のパラメータを調整することで試せます。
