@@ -1,0 +1,17 @@
+dist-newstyle/
+.cabal-sandbox/
+cabal.sandbox.config
+*.hi
+*.o
+*.dyn_hi
+*.dyn_o
+.ghc.environment.*
+
+# チェックポイントファイル（必要なら除外を外す）
+*.bin
+
+# エディタ
+.vscode/
+.idea/
+*.swp
+*~
